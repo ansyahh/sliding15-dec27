@@ -44,14 +44,26 @@ def load_tables():
     with open(os.path.join(here, "table.txt"), "rb") as fh:
         lines = fh.read().split()
     tables = [lzma.decompress(base64.b64decode(line)) for line in lines]
-    # For each tile, the (flat group index, division, table, index in group)
-    # entries it belongs to: one per division.
+    # For each tile, one entry per division with the shifts and masks the
+    # successor loop needs precomputed: (division, table, key shift, key
+    # mask, group-value shift, group-value mask, group key shift).
     tile_info = [[] for _ in range(16)]
     flat = 0
     for di, division in enumerate(DIVISIONS):
         for group in division:
             for idx, tile in enumerate(group):
-                tile_info[tile].append((flat, di, tables[flat], idx))
+                key_shift = 20 * flat + 4 * idx
+                tile_info[tile].append(
+                    (
+                        di,
+                        tables[flat],
+                        key_shift,
+                        ~(15 << key_shift),
+                        5 * flat,
+                        ~(31 << (5 * flat)),
+                        20 * flat,
+                    )
+                )
             flat += 1
     return tables, tile_info
 
@@ -61,6 +73,8 @@ TABLES, TILE_INFO = load_tables()
 
 def solve(board):
     """Return the fewest single-tile slides that solve one board."""
+    if board == list(range(1, 16)) + [0]:
+        return 0
     code = 0
     pos = [0] * 16
     for i, tile in enumerate(board):
@@ -120,13 +134,12 @@ def solve(board):
             nkeys = keys
             nhs = hs
             nd0, nd1, nd2 = d0, d1, d2
-            for flat, di, table, idx in tile_info[tile]:
-                shift = 20 * flat + 4 * idx
-                nkeys = nkeys & ~(15 << shift) | (blank << shift)
-                new_value = table[(nkeys >> (20 * flat)) & 1048575]
-                old_value = (hs >> (5 * flat)) & 31
+            for di, table, key_shift, key_mask, hs_shift, hs_mask, group_shift in tile_info[tile]:
+                nkeys = nkeys & key_mask | (blank << key_shift)
+                new_value = table[(nkeys >> group_shift) & 1048575]
+                old_value = (hs >> hs_shift) & 31
                 if new_value != old_value:
-                    nhs = nhs & ~(31 << (5 * flat)) | (new_value << (5 * flat))
+                    nhs = nhs & hs_mask | (new_value << hs_shift)
                     if di == 0:
                         nd0 += new_value - old_value
                     elif di == 1:
@@ -135,11 +148,16 @@ def solve(board):
                         nd2 += new_value - old_value
             nh = nd0 if nd0 >= nd1 and nd0 >= nd2 else (nd1 if nd1 >= nd2 else nd2)
             best[ncode] = ng
-            buckets[ng + nh].append(
+            # Pathmax: never let a child's f drop below its parent's, which
+            # keeps bucket order valid for this inconsistent heuristic.
+            nf = ng + nh
+            if nf < f:
+                nf = f
+            buckets[nf].append(
                 (ncode, nkeys, ng, nb, blank, nhs, nd0 | nd1 << 6 | nd2 << 12)
             )
-            if ng + nh < min_push:
-                min_push = ng + nh
+            if nf < min_push:
+                min_push = nf
         if min_push < f:
             f = min_push
     raise ValueError("unsolvable board")
@@ -154,6 +172,7 @@ def main():
     answers = [
         str(solve(numbers[i : i + 16])) for i in range(0, len(numbers), 16)
     ]
+    os.makedirs(out_dir, exist_ok=True)
     out_name = name.rsplit(".", 1)[0] + ".out"
     with open(os.path.join(out_dir, out_name), "w") as fh:
         fh.write("\n".join(answers) + "\n")
